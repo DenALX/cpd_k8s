@@ -1,0 +1,279 @@
+networks:
+  spd-network:
+    driver: bridge
+
+volumes:
+  pg-data:
+  ch-data:
+  rmq-data:
+  redis-data:
+
+services:
+  # ==================== ИНФРАСТРУКТУРА ====================
+
+  postgres:
+    build:
+      context: .
+      dockerfile: Dockerfile.postgres
+    container_name: spd-postgres
+    environment:
+      POSTGRES_USER: spd_dev_user
+      POSTGRES_PASSWORD: 12345678
+      POSTGRES_DB: spd_dev_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      # АВТОМАТИЗАЦИЯ: Скрипты .sql выполнятся автоматически при первом запуске
+      - ./init/postgres:/docker-entrypoint-initdb.d:ro
+    networks:
+      - spd-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spd_dev_user -d spd_dev_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.4
+    container_name: spd-clickhouse
+    environment:
+      CLICKHOUSE_USER: spd_dev_user
+      CLICKHOUSE_PASSWORD: 12345678
+      CLICKHOUSE_DB: spd_dev_db
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    volumes:
+      - ch-data:/var/lib/clickhouse
+      # АВТОМАТИЗАЦИЯ: Скрипты .sql выполнятся автоматически при первом запуске
+      - ./init/clickhouse:/docker-entrypoint-initdb.d:ro
+    networks:
+      - spd-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user spd_dev_user --password 12345678 --query 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3.12.13-management
+    container_name: spd-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: spd_dev_user
+      RABBITMQ_DEFAULT_PASS: 12345678
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rmq-data:/var/lib/rabbitmq
+      # АВТОМАТИЗАЦИЯ: Конфиг для автозагрузки определений и сам файл определений
+      - ./init/rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./init/rabbitmq/rabbitmq.json:/etc/rabbitmq/definitions.json:ro
+    networks:
+      - spd-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "rabbitmq-diagnostics -q ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  redis:
+    image: redis:7.2.4
+    container_name: spd-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - spd-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ==================== СЕРВИСЫ СИСТЕМЫ (ЦПД) ====================
+  # (Зависимости обновлены на condition: service_healthy для гарантии готовности БД)
+
+  tman:
+    image: repo.cft.ru/spd-docker-hosted/spd/tman:latest
+    container_name: spd-tman
+    ports:
+      - "6064:6064"
+      - "6164:6164"
+    volumes:
+      - ./configs/tman.toml:/usr/local/etc/tman.toml:ro
+      - ./logs:/var/log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+
+  imp:
+    image: repo.cft.ru/spd-docker-hosted/spd/imp:latest
+    container_name: spd-imp
+    ports:
+      - "8050:8050"
+    volumes:
+      - ./configs/imp.toml:/usr/local/etc/imp.toml:ro
+      - ./logs:/var/log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+
+  enrich:
+    image: repo.cft.ru/spd-docker-hosted/spd/enrich:latest
+    container_name: spd-enrich
+    ports:
+      - "6061:6061"
+      - "6161:6161"
+    volumes:
+      - ./configs/enrich.toml:/usr/local/etc/enrich.toml:ro
+      - ./logs:/var/log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+
+  martbuilder:
+    image: repo.cft.ru/spd-docker-hosted/spd/martbuilder:latest
+    container_name: spd-martbuilder
+    ports:
+      - "6062:6062"
+      - "6162:6162"
+    volumes:
+      - ./configs/mart.toml:/usr/local/etc/mart.toml:ro
+      - ./logs:/var/log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+
+  flca:
+    image: repo.cft.ru/spd-docker-hosted/spd/flca:latest
+    container_name: spd-flca
+    ports:
+      - "6063:6063"
+      - "6163:6163"
+    volumes:
+      - ./configs/flca.toml:/usr/local/etc/flca.toml:ro
+      - ./logs:/var/log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+
+  msgs:
+    image: repo.cft.ru/spd-docker-hosted/spd/msgs:latest
+    container_name: spd-msgs
+    volumes:
+      - ./configs/msgs.toml:/usr/local/etc/msgs.toml:ro
+      - ./logs:/var/log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+
+  reps:
+    image: repo.cft.ru/spd-docker-hosted/spd/reps:latest
+    container_name: spd-reps
+    volumes:
+      - ./configs/reps.toml:/usr/local/etc/reps.toml:ro
+      - ./logs:/var/log
+      # АВТОМАТИЗАЦИЯ: Папка маппится напрямую. Docker создаст её на хосте, если её нет.
+#      - ./xslt_templates:/xslt_templates:rw
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+
+  arm_server:
+    image: repo.cft.ru/spd-docker-hosted/spd/arm_server:latest
+    container_name: spd-arm_server
+    ports:
+      - "3010:3010"
+    volumes:
+      - ./configs/arm_server.toml:/usr/local/etc/arm_server.toml:ro
+      - ./logs:/var/log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+
+  arm:
+    image: repo.cft.ru/spd-docker-hosted/spd/arm:latest
+    container_name: spd-arm
+    ports:
+      - "80:80"
+    volumes:
+      - ./configs/arm.toml:/usr/share/nginx/html/arm.toml:ro
+      - ./logs:/var/log
+      - ./logs/nginx:/var/log/nginx
+    depends_on:
+      arm_server:
+        condition: service_started
+      imp:
+        condition: service_started
+    networks:
+      - spd-network
+    restart: unless-stopped

@@ -1,0 +1,7 @@
+# dynamic_conf.yml
+tls:
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /certs/cert.pem  # Путь внутри контейнера Traefik
+        keyFile: /certs/key.pem    # Путь внутри контейнера Traefik

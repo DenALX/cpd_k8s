@@ -1,0 +1,383 @@
+networks:
+  spd-network:
+    driver: bridge
+
+volumes:
+  pg-data:
+  ch-data:
+  rmq-data:
+  redis-data:
+
+services:
+  # ==================== ИНФРАСТРУКТУРА ====================
+
+#  traefik:
+#    image: traefik:v3.0
+#    command:
+#      - "--providers.docker=true"
+#      - "--providers.docker.exposedbydefault=false" # Проксируем только те контейнеры, где есть label traefik.enable=true
+#      - "--entrypoints.web.address=:80"
+#      - "--entrypoints.websecure.address=:443"
+#      - "--entrypoints.web.http.redirections.entryPoint.to=websecure"
+#      - "--entrypoints.web.http.redirections.entryPoint.scheme=https"
+#      - "--providers.file.filename=/dynamic_conf.yml"
+#      - "--api.insecure=true" # Включает дашборд Traefik на порту 8080 (http://172.29.68.35:8080)
+#      - "--log.level=INFO"
+#    ports:
+#      - "80:80"
+#      - "443:443"
+#      - "8080:8080" # Порт для дашборда Traefik#
+#    volumes:
+#      - /var/run/docker.sock:/var/run/docker.sock:ro
+#      - .init/traefik:/certs:ro
+#      - ./dynamic_conf.yml:/dynamic_conf.yml:ro
+#    networks:
+#      - spd-network
+#    restart: unless-stopped
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:24.0.3
+    container_name: spd-keycloak
+    # В Keycloak 24+ используется proxy-headers вместо proxy=edge для корректной работы за Traefik
+    command: start-dev --import-realm --proxy-headers=xforwarded
+    environment:
+      - KEYCLOAK_ADMIN=admin
+      - KEYCLOAK_ADMIN_PASSWORD=admin
+      - KC_DB=postgres
+      - KC_DB_URL=jdbc:postgresql://postgres:5432/spd_dev_db
+      - KC_DB_USERNAME=spd_dev_user
+      - KC_DB_PASSWORD=12345678
+      - KC_HTTP_ENABLED=true
+      - KC_HTTP_PORT=8080
+      - KC_HOSTNAME_STRICT=false
+      - KC_HOSTNAME_STRICT_HTTPS=false
+      - KC_PROXY_HEADERS=xforwarded
+    ports:
+      - "8081:8080" # Прямой доступ для отладки (можно удалить)
+    volumes:
+      - ./init/keycloak/realm-spd-arm-export.json:/opt/keycloak/data/import/realm.json:ro
+#    labels:
+#      - "traefik.enable=true"
+#      - "traefik.http.routers.spd-keycloak.rule=Host(`172.29.68.35`) && (PathPrefix(`/auth`) || PathPrefix(`/admin`) || PathPrefix(`/realms`) || PathPrefix(`/resources`))"
+#      - "traefik.http.routers.spd-keycloak.entrypoints=websecure"
+#      - "traefik.http.routers.spd-keycloak.tls=true"
+#      - "traefik.http.services.spd-keycloak.loadbalancer.server.port=8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/realms/spd-arm || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+
+  postgres:
+    build:
+      context: .
+      dockerfile: Dockerfile.postgres
+    container_name: spd-postgres
+    environment:
+      POSTGRES_USER: spd_dev_user
+      POSTGRES_PASSWORD: 12345678
+      POSTGRES_DB: spd_dev_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./init/postgres:/docker-entrypoint-initdb.d:ro
+    networks:
+      - spd-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spd_dev_user -d spd_dev_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.4
+    container_name: spd-clickhouse
+    environment:
+      CLICKHOUSE_USER: spd_dev_user
+      CLICKHOUSE_PASSWORD: 12345678
+      CLICKHOUSE_DB: spd_dev_db
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    volumes:
+      - ch-data:/var/lib/clickhouse
+      - ./init/clickhouse:/docker-entrypoint-initdb.d:ro
+    networks:
+      - spd-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user spd_dev_user --password 12345678 --query 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3.12.13-management
+    container_name: spd-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: spd_dev_user
+      RABBITMQ_DEFAULT_PASS: 12345678
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rmq-data:/var/lib/rabbitmq
+      - ./init/rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./init/rabbitmq/rabbitmq.json:/etc/rabbitmq/definitions.json:ro
+    networks:
+      - spd-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "rabbitmq-diagnostics -q ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  redis:
+    image: redis:7.2.4
+    container_name: spd-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - spd-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ==================== СЕРВИСЫ СИСТЕМЫ (ЦПД) ====================
+
+  tman:
+    image: repo.cft.ru/spd-docker-hosted/spd/tman:1.0.1-RC02
+    container_name: spd-tman
+    ports:
+      - "6064:6064"
+      - "6164:6164"
+    volumes:
+      - ./configs/tman.toml:/usr/local/etc/tman.toml:ro
+      - ./logs:/var/log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:6164/health | grep -q '\"status\":\"healthy\"'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  imp:
+    image: repo.cft.ru/spd-docker-hosted/spd/imp:1.0.0-RC7
+    container_name: spd-imp
+    volumes:
+      - ./configs/imp.toml:/usr/local/etc/imp.toml:ro
+      - ./logs:/var/log
+    ports:
+      - "8050:8050"
+#    labels:
+#      - "traefik.enable=true"
+#      - "traefik.http.routers.spd-imp.rule=Host(`172.29.68.35`)"
+#      - "traefik.http.routers.spd-imp.entrypoints=websecure"
+#      - "traefik.http.routers.spd-imp.tls=true"
+#      - "traefik.http.services.spd-imp.loadbalancer.server.port=8050"
+#      - "traefik.http.routers.spd-imp.priority=10" # Приоритет выше, чем у фронта
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+
+  enrich:
+    image: repo.cft.ru/spd-docker-hosted/spd/enrich:1.0.0-RC16
+    container_name: spd-enrich
+    ports:
+      - "6061:6061"
+      - "6161:6161"
+    volumes:
+      - ./configs/enrich.toml:/usr/local/etc/enrich.toml:ro
+      - ./logs:/var/log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:6161/health | grep -q '\"status\":\"healthy\"'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  martbuilder:
+    image: repo.cft.ru/spd-docker-hosted/spd/martbuilder:1.0.0-RC24
+    container_name: spd-martbuilder
+    ports:
+      - "6062:6062"
+      - "6162:6162"
+    volumes:
+      - ./configs/mart.toml:/usr/local/etc/mart.toml:ro
+      - ./logs:/var/log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:6162/health | grep -q '\"status\":\"healthy\"'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  flca:
+    image: repo.cft.ru/spd-docker-hosted/spd/flca:1.0.0-RC29
+    container_name: spd-flca
+    ports:
+      - "6063:6063"
+      - "6163:6163"
+    volumes:
+      - ./configs/flca.toml:/usr/local/etc/flca.toml:ro
+      - ./logs:/var/log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:6163/health | grep -q '\"status\":\"healthy\"'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  msgs:
+    image: repo.cft.ru/spd-docker-hosted/spd/msgs:1.0.0-RC11
+    container_name: spd-msgs
+    volumes:
+      - ./configs/msgs.toml:/usr/local/etc/msgs.toml:ro
+      - ./logs:/var/log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+
+  reps:
+    image: repo.cft.ru/spd-docker-hosted/spd/reps:1.0.0-RC30
+    container_name: spd-reps
+    volumes:
+      - ./configs/reps.toml:/usr/local/etc/reps.toml:ro
+      - ./logs:/var/log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+
+  arm_server:
+    image: repo.cft.ru/spd-docker-hosted/spd/arm_server:1.0.0-RC14
+    container_name: spd-arm_server
+    volumes:
+      - ./configs/arm_server.toml:/usr/local/etc/arm_server.toml:ro
+      - ./logs:/var/log
+    ports:
+      - "3010:3010"
+#    labels:
+#      - "traefik.enable=true"
+#      - "traefik.http.routers.spd-arm-server.rule=Host(`172.29.68.35`)"
+#      - "traefik.http.routers.spd-arm-server.entrypoints=websecure"
+#      - "traefik.http.routers.spd-arm-server.tls=true"
+#      - "traefik.http.services.spd-arm-server.loadbalancer.server.port=3010"
+#      - "traefik.http.routers.spd-arm-server.priority=10" # Приоритет выше, чем у фронта
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - spd-network
+    restart: unless-stopped
+
+  arm:
+    image: repo.cft.ru/spd-docker-hosted/spd/arm:1.0.0-RC14
+    container_name: spd-arm
+    # Блок ports удален, так как 80 и 443 уже слушает Traefik. 
+    # Пробрасывать их здесь нельзя — будет ошибка "port is already allocated".
+    volumes:
+      - ./configs/arm.toml:/usr/share/nginx/html/arm.toml:ro
+      - ./logs/nginx:/var/log/nginx
+    ports:
+      - "80:80"
+#    labels:
+#      - "traefik.enable=true"
+#      - "traefik.http.routers.spd-arm.rule=Host(`172.29.68.35`)"
+#      - "traefik.http.routers.spd-arm.entrypoints=websecure"
+#      - "traefik.http.routers.spd-arm.tls=true"
+#      - "traefik.http.services.spd-arm.loadbalancer.server.port=80"
+#      - "traefik.http.routers.spd-arm.priority=1" # Низкий приоритет: работает как catch-all для фронта
+    depends_on:
+      arm_server:
+        condition: service_started
+      imp:
+        condition: service_started
+    networks:
+      - spd-network
+    restart: unless-stopped
